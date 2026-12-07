@@ -54,16 +54,24 @@ const (
 
 var hostIfacesIp []net.IP
 
+type loadedOffset struct {
+	sent int64
+	recv int64
+}
+
 type Engine struct {
-	Devices    Devices
-	Host       Device
-	Stores     map[StoreTypes]Store
-	cancelFunc context.CancelFunc
-	done       chan struct{}
-	loaded     DeviceMap
-	prevLoaded bool
-	day        string
-	dayMu      sync.Mutex
+	Devices       Devices
+	Host          Device
+	Stores        map[StoreTypes]Store
+	cancelFunc    context.CancelFunc
+	done          chan struct{}
+	loaded        DeviceMap
+	prevLoaded    bool
+	loadedUp      int64
+	loadedDown    int64
+	loadedDevices map[string]loadedOffset
+	day           string
+	dayMu         sync.Mutex
 }
 
 func (e *Engine) Shutdown() {
@@ -151,13 +159,12 @@ func (e *Engine) DeviceByIP(ip string) (*Device, bool) {
 
 func (e *Engine) BlockDevice(d *Device) error {
 	e.Devices.mu.Lock()
+	defer e.Devices.mu.Unlock()
 	err := cleanDeviceForwardBlock(d)
 	if err != nil {
 		return err
 	}
-	err = setDeviceForwardBlock(d, true)
-	e.Devices.mu.Unlock()
-	return err
+	return setDeviceForwardBlock(d, true)
 }
 
 func (e *Engine) GetDeviceById(ip string) *Device {
@@ -226,16 +233,15 @@ func (e *Engine) UnblockDevice(d *Device) error {
 }
 
 func (e *Engine) Clear() error {
-	// save current first to db then prune everything
 	e.SaveCurrent()
 	loaded := e.loadFromStore()
 	e.Devices.mu.Lock()
 	defer e.Devices.mu.Unlock()
 
-	gwIP, gwMac, _ := Gateway()
+	gwIP, gwMac, gwFound := Gateway()
 	var gwDevice Device
 	for _, d := range e.Devices.Devices {
-		if d.IP.Equal(gwIP) {
+		if gwFound && d.IP.Equal(gwIP) {
 			gwDevice = *d
 		}
 	}
@@ -252,20 +258,33 @@ func (e *Engine) Clear() error {
 
 	e.loaded = loaded
 	e.prevLoaded = false
+	e.loadedUp = 0
+	e.loadedDown = 0
+	e.loadedDevices = nil
+	startTime = time.Now()
 
-	e.Devices.Devices[createDeviceHash("", net.HardwareAddr(e.Host.MAC).String())] = &e.Host
-	e.Devices.Devices[createDeviceHash("", gwMac.String())] = &gwDevice
+	if len(e.Host.MAC) > 0 {
+		e.Devices.Devices[createDeviceHash("", net.HardwareAddr(e.Host.MAC).String())] = &e.Host
+	}
+	if gwFound && len(gwMac) > 0 {
+		e.Devices.Devices[createDeviceHash("", gwMac.String())] = &gwDevice
+	}
 
 	return nil
 }
 
 func (e *Engine) SaveCurrent() error {
+	if e.Devices.mu == nil || e.Devices.TotalSent == nil || e.Devices.TotalRecieved == nil {
+		return nil
+	}
 	e.dayMu.Lock()
 	defer e.dayMu.Unlock()
 
 	e.Devices.mu.RLock()
 	list := DevicesSnapshot(e.Devices.Devices)
 	up, down := *e.Devices.TotalSent, *e.Devices.TotalRecieved
+	loadedUp, loadedDown := e.loadedUp, e.loadedDown
+	offsets := e.loadedDevices
 	e.Devices.mu.RUnlock()
 
 	st := e.Stores[DBSTORE]
@@ -275,17 +294,44 @@ func (e *Engine) SaveCurrent() error {
 	if err := st.writeAll(list); err != nil {
 		return err
 	}
-	st.writeSession(up, down, startTime)
+
+	sessionUp := max(int64(0), up-loadedUp)
+	sessionDown := max(int64(0), down-loadedDown)
+	dayList := list
+	if len(offsets) > 0 {
+		dayList = make([]Device, len(list))
+		copy(dayList, list)
+		for i := range dayList {
+			mac := net.HardwareAddr(dayList[i].MAC).String()
+			if off, ok := offsets[mac]; ok {
+				dayList[i].BytesSent = max(int64(0), dayList[i].BytesSent-off.sent)
+				dayList[i].BytesReceived = max(int64(0), dayList[i].BytesReceived-off.recv)
+			}
+		}
+	}
+
+	st.writeSession(sessionUp, sessionDown, startTime)
 
 	gw, _, _ := Gateway()
+	hostIP := ""
+	if e.Host.IP != nil {
+		hostIP = e.Host.IP.String()
+	}
+	gwIP := ""
+	if gw != nil {
+		gwIP = gw.String()
+	}
 	today := time.Now().Format("2006-01-02")
+	if e.day == "" {
+		e.day = today
+	}
 	if today != e.day {
-		if err := st.saveDay(list, up, down, e.day, e.Host.IP.String(), gw.String()); err != nil {
+		if err := st.saveDay(dayList, sessionUp, sessionDown, e.day, hostIP, gwIP); err != nil {
 			return err
 		}
 		e.day = today
 	}
-	return st.saveDay(list, up, down, e.day, e.Host.IP.String(), gw.String())
+	return st.saveDay(dayList, sessionUp, sessionDown, e.day, hostIP, gwIP)
 }
 
 func (e *Engine) Days() []string {
@@ -319,6 +365,9 @@ func (e *Engine) loadFromStore() DeviceMap {
 }
 
 func (e *Engine) LoadPrevSession() {
+	if e.Devices.mu == nil {
+		return
+	}
 	e.Devices.mu.RLock()
 	if e.prevLoaded || len(e.loaded) == 0 {
 		e.Devices.mu.RUnlock()
@@ -328,10 +377,20 @@ func (e *Engine) LoadPrevSession() {
 	prev := e.loaded
 	e.Devices.mu.RUnlock()
 
-	merged := make(DeviceMap, len(prev))
+	now := time.Now()
+	merged := make(DeviceMap, len(prev)+len(list))
+	offsets := make(map[string]loadedOffset, len(prev))
+	var addedUp, addedDown int64
 	for key, p := range prev {
 		d := *p
+		d.prevBytesSent = d.BytesSent
+		d.prevBytesRecv = d.BytesReceived
+		d.lastMeasure = now
 		merged[key] = &d
+		mac := net.HardwareAddr(d.MAC).String()
+		offsets[mac] = loadedOffset{sent: d.BytesSent, recv: d.BytesReceived}
+		addedUp += d.BytesSent
+		addedDown += d.BytesReceived
 	}
 
 	for _, src := range list {
@@ -339,11 +398,22 @@ func (e *Engine) LoadPrevSession() {
 		dst, ok := merged[key]
 		if ok {
 			e.syncDevices(&src, dst)
+			dst.prevBytesSent = dst.BytesSent
+			dst.prevBytesRecv = dst.BytesReceived
+			dst.lastMeasure = now
+		} else {
+			d := src
+			merged[key] = &d
 		}
 	}
 
 	e.Devices.mu.Lock()
 	e.Devices.Devices = merged
+	*e.Devices.TotalSent += addedUp
+	*e.Devices.TotalRecieved += addedDown
+	e.loadedUp = addedUp
+	e.loadedDown = addedDown
+	e.loadedDevices = offsets
 	e.prevLoaded = true
 	e.Devices.mu.Unlock()
 }
@@ -407,16 +477,23 @@ func (e *Engine) ChangeDeviceName(mac net.HardwareAddr, newName string) {
 	e.Devices.mu.Lock()
 	key := createDeviceHash("", mac.String())
 
-	if _, ok := e.Devices.Devices[key]; !ok {
+	dev, ok := e.Devices.Devices[key]
+	if !ok {
+		e.Devices.mu.Unlock()
 		log.Printf("Failed to find device with key: (%s) to change it's name", key)
 		return
 	}
-	e.Devices.Devices[key].Name = capitalize(newName)
+	name := capitalize(newName)
+	dev.Name = name
+	if prev, ok := e.loaded[key]; ok {
+		prev.Name = name
+	}
+	devCopy := *dev
 	e.Devices.mu.Unlock()
 
 	st := e.Stores[DBSTORE]
 	if st != nil {
-		st.write(e.Devices.Devices[key])
+		_ = st.write(&devCopy)
 	}
 }
 
@@ -550,8 +627,9 @@ func (e *Engine) Setup() {
 		log.Printf("Error creating app cache directory: %s", err.Error())
 	}
 	logPath := filepath.Join(appCacheDir, "fmmon.log")
-	f, _ := os.Open(logPath)
-	log.SetOutput(f)
+	if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err == nil {
+		log.SetOutput(f)
+	}
 	sqliteDbPath := filepath.Join(appCacheDir, "fmmon.db")
 
 	dbs := &DatabaseStore{}
@@ -602,7 +680,7 @@ func (e *Engine) Start() {
 	go arpSendForgedReplys(&e.Devices, e.Host, handle, ctx, errChan)
 	//
 	go relay(&e.Devices, e.Host, ctx, errChan)
-	go persist(&e.Devices, e.Stores, e.Host, ctx, errChan)
+	go e.persist(ctx, errChan)
 	//
 	timer := time.Minute * 2
 	ticker := time.NewTicker(timer)
@@ -675,6 +753,7 @@ func arpRecieve(deviceCh chan *Device, host Device, handle *pcap.Handle, ctx con
 	)
 	packetsCh := packetSource.PacketsCtx(ctx)
 
+	gwTarget := defaultGatewayIP(host)
 	for {
 		for packet := range packetsCh {
 			arpLayer := packet.Layer(layers.LayerTypeARP)
@@ -701,8 +780,8 @@ func arpRecieve(deviceCh chan *Device, host Device, handle *pcap.Handle, ctx con
 				continue
 			}
 
-			if gateWay.Load() == nil {
-				if srcIP.Equal(net.ParseIP("192.168.1.1")) {
+			if gateWay.Load() == nil && gwTarget != nil {
+				if srcIP.Equal(gwTarget) {
 					gateWay.Store(&gateway{ip: srcIP, mac: srcMAC})
 					fmt.Println("found gateway" + fmt.Sprintf("%s %s", srcIP.String(), srcMAC.String()))
 				}
@@ -877,25 +956,16 @@ func arpSendForgedReplys(devices *Devices, host Device, handle *pcap.Handle, ctx
 
 }
 
-func persist(devices *Devices, stores map[StoreTypes]Store, host Device, ctx context.Context, errChan chan error) {
-	thrshold := time.Second * 80
-	ticker := time.NewTicker(thrshold)
+func (e *Engine) persist(ctx context.Context, errChan chan error) {
+	ticker := time.NewTicker(time.Second * 80)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			devices.mu.RLock()
-			list := DevicesSnapshot(devices.Devices)
-			devices.mu.RUnlock()
-			for k, s := range stores {
-				if s == nil {
-					log.Println("Can't write to: %s", k)
-					continue
-				}
-				if err := s.writeAll(list); err != nil {
-					errChan <- err
-				}
+			if err := e.SaveCurrent(); err != nil {
+				errChan <- err
 			}
 		}
 	}

@@ -3,6 +3,7 @@ spoofer
 
 # Build output
 /bin/
+/dist/
 frontend/dist/
 
 # Dependency dirs

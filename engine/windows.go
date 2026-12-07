@@ -4,83 +4,133 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math"
 	"net"
+	"os"
 	"sync"
 	"time"
-
 	"unsafe"
 
-	"github.com/gopacket/gopacket"
-	"github.com/gopacket/gopacket/layers"
 	"github.com/gopacket/gopacket/pcap"
 	"golang.org/x/sys/windows"
 )
 
-func cleanDeviceForwardBlock(d *Device) error { return nil }
+var (
+	dllHandle            *windows.LazyDLL
+	winShaper            = newTrafficShaper()
+	activeIfaceMu        sync.RWMutex
+	activeIface          string
+	activeForwardChanged bool
+
+	relayMu   sync.Mutex
+	relayWD   *winDivertHandle
+	relayDone chan struct{}
+)
+
+func cleanDeviceForwardBlock(d *Device) error {
+	return nil
+}
 
 func setup_platform(ifaces []string, host Device) error {
+	if len(host.Mask.Mask) != net.IPv4len {
+		return errors.New("Npcap could not find the active network interface; verify Npcap is installed and run as Administrator")
+	}
+
+	activeIfaceMu.Lock()
+	activeIface = host.IfaceFriendly
+	activeIfaceMu.Unlock()
+
+	changed := false
 	state := GetNetworkForwardState(ifaces)
 	log.Println("state", state)
 	if state != FORWARD_ACCEPT {
-		err := SetNetworkForwardState(ifaces, FORWARD_ACCEPT)
-		if err != nil {
-			panic(err)
+		if err := SetNetworkForwardState(ifaces, FORWARD_ACCEPT); err != nil {
+			return err
 		}
 		if GetNetworkForwardState(ifaces) != FORWARD_ACCEPT {
-			panic(fmt.Errorf("couldn't enable forwarding state :(%s) for dev (%s)", state, host.Interface))
+			return fmt.Errorf("couldn't enable forwarding state :(%s) for dev (%s)", state, host.Interface)
 		}
+		changed = true
+		activeIfaceMu.Lock()
+		activeForwardChanged = true
+		activeIfaceMu.Unlock()
+	}
+
+	wd, err := openWinDivert("ip", winDivertLayerNetworkForward, 0, 0)
+	if err != nil {
+		if changed {
+			_ = SetNetworkForwardState(ifaces, FORWARD_DROP)
+			activeIfaceMu.Lock()
+			activeForwardChanged = false
+			activeIfaceMu.Unlock()
+		}
+		return err
+	}
+	_ = wd.setParam(winDivertParamQueueLength, winDivertQueueLengthMax)
+	_ = wd.setParam(winDivertParamQueueSize, winDivertQueueSizeMax)
+
+	relayMu.Lock()
+	prev := relayWD
+	relayWD = wd
+	relayMu.Unlock()
+	if prev != nil {
+		_ = prev.shutdown(winDivertShutdownBoth)
+		_ = prev.close()
 	}
 
 	TeardownLimiter(host.Interface)
-	err := InitLimiter(host.Interface)
-	if err != nil {
-		return err
-	}
-	return nil
+	return InitLimiter(host.Interface)
 }
+
 func EnsureNetRawCap() (bool, string) {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		if exe, err := os.Executable(); err == nil {
+			verb, _ := windows.UTF16PtrFromString("runas")
+			exePtr, _ := windows.UTF16PtrFromString(exe)
+			argsPtr, _ := windows.UTF16PtrFromString(windows.ComposeCommandLine(os.Args[1:]))
+			cwd, _ := os.Getwd()
+			cwdPtr, _ := windows.UTF16PtrFromString(cwd)
+			if err := windows.ShellExecute(0, verb, exePtr, argsPtr, cwdPtr, windows.SW_SHOWNORMAL); err == nil {
+				os.Exit(0)
+			}
+		}
+		return false, "Administrator privileges are required. Right-click fmmon.exe and choose 'Run as administrator'."
+	}
+
+	if err := pcap.LoadWinPCAP(); err != nil {
+		return false, "Npcap is not installed. Download and install Npcap from https://npcap.com and restart fmmon."
+	}
+
+	if err := checkWinDivert(); err != nil {
+		return false, err.Error()
+	}
+
 	return true, ""
 }
 
 func setDeviceForwardBlock(d *Device, block bool) error {
-	return nil
-}
-
-var dllHandle *windows.LazyDLL
-
-func tcCommand(args ...string) error {
-	return nil
-}
-
-func tcDeleteFilter(iface, filterHandle, side, ip string) error {
-	return nil
-}
-
-func tcChangeUpRate(iface, ip, upRate, upClass string) error {
-	return nil
-}
-
-func tcChangeDownRate(iface, ip, downRate, downClass string) error {
-	return nil
-}
-
-func tcAddUpload(iface, victimIP, upRate, upClass string) error {
-	return nil
-}
-
-func tcAddDownload(iface, victimIP, downRate, downClass string) error {
+	d.Blocked = block
 	return nil
 }
 
 func TeardownLimiter(iface string) {
-	// No-op on Windows.
+	winShaper.clear()
 }
 
 func InitLimiter(iface string) error {
+	winShaper.clear()
 	return nil
+}
+
+func addRateLimit(iface, victimIP, rateType, rate string) error {
+	return winShaper.set(victimIP, rateType, rate)
+}
+
+func removeRateLimit(iface, victimIP, rateType string) error {
+	return winShaper.remove(victimIP, rateType)
 }
 
 func loadDll() {
@@ -91,6 +141,16 @@ func loadDll() {
 
 func getMaxFrameLen() int {
 	return math.MaxInt
+}
+
+func GetIpFwdState() bool {
+	activeIfaceMu.RLock()
+	iface := activeIface
+	activeIfaceMu.RUnlock()
+	if iface == "" {
+		return false
+	}
+	return GetNetworkForwardState([]string{"", iface}) == FORWARD_ACCEPT
 }
 
 func SetNetworkForwardState(iface []string, state forwardState) error {
@@ -122,7 +182,9 @@ func SetNetworkForwardState(iface []string, state forwardState) error {
 }
 
 func getIfaceRow(iface []string) (windows.MibIpInterfaceRow, error) {
-	loadDll()
+	if len(iface) < 2 || iface[1] == "" {
+		return windows.MibIpInterfaceRow{}, errors.New("empty interface name")
+	}
 	ifi, err := net.InterfaceByName(iface[1])
 	if err != nil {
 		return windows.MibIpInterfaceRow{}, err
@@ -133,283 +195,192 @@ func getIfaceRow(iface []string) (windows.MibIpInterfaceRow, error) {
 		InterfaceIndex: uint32(ifi.Index),
 	}
 
-	getIpInterfaceEntry := dllHandle.NewProc("GetIpInterfaceEntry")
-	ret, _, _ := getIpInterfaceEntry.Call(uintptr(unsafe.Pointer(&row)))
-	if ret != 0 {
-		return windows.MibIpInterfaceRow{}, fmt.Errorf("GetIpInterfaceEntry failed for %q (index %d): code %d", iface[1], ifi.Index, ret)
+	if err := windows.GetIpInterfaceEntry(&row); err != nil {
+		return windows.MibIpInterfaceRow{}, fmt.Errorf("GetIpInterfaceEntry failed for %q (index %d): %w", iface[1], ifi.Index, err)
 	}
 	return row, nil
 }
 
 func GetNetworkForwardState(iface []string) forwardState {
-	loadDll()
-
 	row, err := getIfaceRow(iface)
 	if err != nil {
-		panic("err: " + err.Error())
-
-	}
-	switch row.ForwardingEnabled {
-	case 0:
 		return FORWARD_DROP
-	case 1:
+	}
+	if row.ForwardingEnabled != 0 {
 		return FORWARD_ACCEPT
 	}
-	return ""
+	return FORWARD_DROP
 }
 
-type Bucket struct {
-	LimitedDeviceData map[string][]byte
-	mu                *sync.RWMutex
-	tc                *time.Ticker
-}
-
-func (b *Bucket) Put(d *Device, upDown string, data []byte) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	hash := createDeviceHash(d.IP.String(), net.HardwareAddr(d.MAC).String()) + upDown
-	currBucketData, ok := b.LimitedDeviceData[hash]
-	if !ok {
-		b.LimitedDeviceData[hash] = data
-		return
-	}
-	b.LimitedDeviceData[hash] = append(currBucketData, data...)
-}
-
-func getUpDown(hash string) string {
-	n := len(hash)
-	if hash[n-2] == 'u' {
-		return "up"
-	}
-	return "down"
-}
-
-func (b *Bucket) Clear(d *Device) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	delete(b.LimitedDeviceData, createDeviceHash(d.IP.String(), net.HardwareAddr(d.MAC).String()))
-}
-
-func (b *Bucket) Run(handle *pcap.Handle, ds *Devices, ctx context.Context, errChan chan error) {
-	for {
-		b.mu.Lock()
-		for hash, data := range b.LimitedDeviceData {
-			ds.mu.RLock()
-			d, ok := ds.Devices[hash]
-			if !ok {
+func defaultGatewayIP(host Device) net.IP {
+	size := uint32(15000)
+	for range 3 {
+		buf := make([]byte, size)
+		aa := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0]))
+		err := windows.GetAdaptersAddresses(windows.AF_INET, windows.GAA_FLAG_INCLUDE_GATEWAYS, 0, aa, &size)
+		if errors.Is(err, windows.ERROR_BUFFER_OVERFLOW) {
+			continue
+		}
+		if err != nil {
+			break
+		}
+		host4 := host.IP.To4()
+		for cur := aa; cur != nil; cur = cur.Next {
+			matched := false
+			for ua := cur.FirstUnicastAddress; ua != nil; ua = ua.Next {
+				if ip := ua.Address.IP().To4(); ip != nil && host4 != nil && ip.Equal(host4) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
 				continue
 			}
-			ds.mu.RUnlock()
-			upDown := getUpDown(hash)
-			switch upDown {
-			case "up":
-				limit := d.UpRateLimit * 1000 / 8
-				if d.UpRateLimit > 0 && d.UpRate < limit {
-					lenAllowed := int(d.UpRateLimit - d.UpRate)
-					err := handle.WritePacketData(data[:lenAllowed])
-					if err != nil {
-						log.Println("Error writing packet:", err)
-					} else {
-						b.LimitedDeviceData[hash] = data[lenAllowed:]
-					}
-				}
-			case "down":
-				limit := d.DownRateLimit * 1000 / 8
-				if d.DownRateLimit > 0 && d.DownRate < limit {
-					lenAllowed := int(d.DownRateLimit - d.DownRate)
-					err := handle.WritePacketData(data[:lenAllowed])
-					if err != nil {
-						log.Println("Error writing packet:", err)
-					} else {
-						b.LimitedDeviceData[hash] = data[lenAllowed:]
-					}
+			for gw := cur.FirstGatewayAddress; gw != nil; gw = gw.Next {
+				if ip := gw.Address.IP().To4(); ip != nil && !ip.IsUnspecified() {
+					out := make(net.IP, net.IPv4len)
+					copy(out, ip)
+					return out
 				}
 			}
 		}
-		b.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return
-		}
+		break
 	}
+	return net.ParseIP("192.168.1.1")
 }
 
-// Relay act as a router on windows so it forwards the traffic through the machine to the victim
-// and alos counts the bytes sent and received along side rates.
 func relay(devices *Devices, host Device, ctx context.Context, errChan chan error) {
-	// Own handle: a pcap handle may only be read by one goroutine, and ArpRCV
-	// already owns the one opened in Start.
-	inactive, err := pcap.NewInactiveHandle(host.Interface)
-	if err != nil {
-		return
-	}
-	defer inactive.CleanUp()
-	// NOTE : I am experimenting with diffrenet settings since i don't know alot about them
-	//
-	if err := inactive.SetSnapLen(65536); err != nil {
-		return
-	}
-	if err := inactive.SetBufferSize(32 * 1024 * 1024); err != nil { // 32MB ring
-		return
-	}
-	if err := inactive.SetPromisc(true); err != nil {
-		return
-	}
-	if err := inactive.SetTimeout(50 * time.Millisecond); err != nil {
-		return
-	}
-	if err := inactive.SetImmediateMode(false); err != nil {
-		return
-	}
-	if err := inactive.SetPromisc(true); err != nil {
-		return
-	}
+	relayMu.Lock()
+	wd := relayWD
+	relayMu.Unlock()
 
-	handle, err := inactive.Activate()
-	if err != nil {
-		errChan <- err
-		log.Println("relay: open failed:", err)
-		return
-	}
-	defer handle.Close()
-	bucket := Bucket{
-		LimitedDeviceData: make(map[string][]byte),
-		mu:                &sync.RWMutex{},
-		tc:                time.NewTicker(time.Millisecond * 1),
-	}
-	go bucket.Run(handle, devices, ctx, errChan)
-
-	hostMAC := net.HardwareAddr(host.MAC)
-	hostIP := host.IP
-
-	// Only frames addressed to us can be transit. This one clause also drops
-	// broadcast, multicast, and our own injected frames.
-	filter := "ether dst " + hostMAC.String() + " and ip"
-	if err := handle.SetBPFFilter(filter); err != nil {
-		errChan <- err
-		log.Println("relay: bpf failed:", err)
-		return
-	}
-
-	packetsCh := gopacket.NewPacketSource(handle, handle.LinkType()).PacketsCtx(ctx)
-	ticker := time.NewTicker(time.Second * 1)
-	var prevTick int
-	var newtTick int
-	for {
-		if newtTick == math.MaxInt-1 {
-			newtTick, prevTick = 0, 0
+	if wd == nil {
+		var err error
+		wd, err = openWinDivert("ip", winDivertLayerNetworkForward, 0, 0)
+		if err != nil {
+			log.Println("relay: WinDivertOpen failed:", err)
+			select {
+			case errChan <- err:
+			case <-ctx.Done():
+			}
+			return
 		}
+		_ = wd.setParam(winDivertParamQueueLength, winDivertQueueLengthMax)
+		_ = wd.setParam(winDivertParamQueueSize, winDivertQueueSizeMax)
+	}
+
+	done := make(chan struct{})
+	loopDone := make(chan struct{})
+	watchDone := make(chan struct{})
+
+	relayMu.Lock()
+	relayWD = wd
+	relayDone = done
+	relayMu.Unlock()
+
+	go func() {
+		defer close(watchDone)
 		select {
 		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			newtTick++
-		case packet, ok := <-packetsCh:
-			if !ok {
-				return
+			_ = wd.shutdown(winDivertShutdownBoth)
+		case <-loopDone:
+		}
+	}()
 
+	tickDone := make(chan struct{})
+	go func() {
+		defer close(tickDone)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-loopDone:
+				return
+			case <-ticker.C:
+				devices.mu.Lock()
+				for _, d := range devices.Devices {
+					devices.TotalSent, devices.TotalRecieved = d.tick(devices.TotalSent, devices.TotalRecieved)
+				}
+				devices.mu.Unlock()
 			}
+		}
+	}()
+
+	defer func() {
+		close(loopDone)
+		<-watchDone
+		<-tickDone
+		relayMu.Lock()
+		if relayWD == wd {
+			relayWD = nil
+			relayDone = nil
+		}
+		relayMu.Unlock()
+		_ = wd.close()
+		close(done)
+	}()
+
+	buf := make([]byte, winDivertBufSize)
+	var addr winDivertAddress
+	for {
+		n, err := wd.recv(buf, &addr)
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, windows.ERROR_NO_DATA) {
+				return
+			}
+			log.Println("relay: WinDivertRecv error:", err)
+			if errors.Is(err, windows.ERROR_INVALID_HANDLE) {
+				return
+			}
+			continue
+		}
+		pkt := buf[:n]
+		if !processForwardPacket(devices, winShaper, host.IP, pkt, time.Now()) {
+			continue
+		}
+		if _, err := wd.send(pkt, &addr); err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-
-			data := packet.Data()
-			if len(data) < 34 { // 14 Ethernet + 20 minimal IPv4
-				continue
-			}
-			if net.HardwareAddr(data[6:12]).String() == hostMAC.String() {
-				continue // our own injection, reflected back
-			}
-			capture := packet.Metadata().CaptureInfo
-			if capture.CaptureLength < capture.Length {
-				continue
-			}
-			if len(packet.Data()) > getMaxFrameLen() {
-				continue
-			}
-			ipLayer := packet.Layer(layers.LayerTypeIPv4)
-			if ipLayer == nil {
-				continue
-			}
-			ip4 := ipLayer.(*layers.IPv4)
-			src, dst := ip4.SrcIP, ip4.DstIP
-
-			if src.Equal(hostIP) || dst.Equal(hostIP) {
-				continue // our own traffic
-			}
-
-			var srcDev, dstDev *Device
-			var nextHop net.HardwareAddr
-			var upDown string
-			var bucketDevice *Device
-
-			bytes := int64(ip4.Length)
-
-			devices.mu.Lock()
-			for _, d := range devices.Devices {
-				shouldTick := false
-				if d.IP.Equal(dst) {
-					upDown = "up"
-					bucketDevice = d
-					dstDev = d
-					d.BytesReceived += bytes
-					shouldTick = true
-				}
-				if d.IP.Equal(src) {
-					upDown = "down"
-					bucketDevice = d
-					srcDev = d
-					d.BytesSent += bytes
-					shouldTick = true
-				}
-				if newtTick > prevTick {
-					if shouldTick {
-						devices.TotalSent, devices.TotalRecieved = d.tick(devices.TotalSent, devices.TotalRecieved)
-						prevTick++
-					}
-				}
-			}
-			devices.mu.Unlock()
-
-			// internet/LAN -> victim: deliver straight to the victim.
-			if dstDev != nil {
-				if dstDev.Blocked {
-					continue
-				}
-				nextHop = net.HardwareAddr(dstDev.MAC)
-			}
-
-			// victim -> internet: hand it back to the real gateway.
-			if srcDev != nil {
-				if srcDev.Blocked {
-					continue
-				}
-				gw := gateWay.Load()
-				if gw == nil {
-					continue
-				}
-				nextHop = net.HardwareAddr(gw.mac)
-			}
-
-			if nextHop == nil || nextHop.String() == hostMAC.String() {
-				continue
-			}
-
-			copy(data[0:6], nextHop)  // Ethernet dst -> the real next hop
-			copy(data[6:12], hostMAC) // Ethernet src -> us
-			if bucketDevice.DownRateLimit > 0 || bucketDevice.UpRateLimit > 0 {
-				bucket.Put(bucketDevice, upDown, data)
-			} else {
-				err := handle.WritePacketData(data)
-				if err != nil {
-					log.Println("relay: inject failed:", err)
-				}
-			}
+			log.Println("relay: WinDivertSend error:", err)
 		}
 	}
 }
 
-func addRateLimit(iface, victimIP, rateType, rate string) error { return nil }
-func removeRateLimit(iface, victimIP, upRate string) error      { return nil }
+func shutdown(e *Engine) {
+	relayMu.Lock()
+	wd := relayWD
+	done := relayDone
+	relayMu.Unlock()
 
-func shutdown(e *Engine) {}
+	if wd != nil {
+		_ = wd.shutdown(winDivertShutdownBoth)
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+	} else if wd != nil {
+		_ = wd.close()
+		relayMu.Lock()
+		if relayWD == wd {
+			relayWD = nil
+		}
+		relayMu.Unlock()
+	}
+
+	TeardownLimiter(e.Host.Interface)
+
+	activeIfaceMu.Lock()
+	changed := activeForwardChanged
+	iface := activeIface
+	activeForwardChanged = false
+	activeIfaceMu.Unlock()
+
+	if changed && iface != "" {
+		_ = SetNetworkForwardState([]string{e.Host.Interface, iface}, FORWARD_DROP)
+	}
+}

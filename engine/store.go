@@ -22,7 +22,6 @@ type Store interface {
 	day(day string) (DaySnapshot, bool)
 }
 
-// @File
 type FileStore struct {
 	key string
 
@@ -53,26 +52,62 @@ func (f *FileStore) saveDay([]Device, int64, int64, string, string, string) erro
 func (f *FileStore) days() []string                                               { return nil }
 func (f *FileStore) day(string) (DaySnapshot, bool)                               { return DaySnapshot{}, false }
 
-// @Db
 type DatabaseStore struct {
 	DB *gorm.DB
 	mu sync.Mutex
 }
 
-func (d *DatabaseStore) write(dev *Device) error {
-	devSnapShot := toSnapshot(*dev)
-	fmt.Printf("saving device to db: %s", dev.Name)
-	d.DB.Save(&devSnapShot)
-	return nil
+func currentSessionKey() string {
+	if startTime.IsZero() {
+		return ""
+	}
+	return startTime.UTC().Format(time.RFC3339Nano)
 }
 
-// TODO: // increment values where possible
-// bytes /sent/received .. etc
+func saveDeviceSnapshot(tx *gorm.DB, dev Device) error {
+	snap := toSnapshot(dev)
+	if snap.MAC == "" {
+		return nil
+	}
+	var existing DeviceSnapShot
+	res := tx.Select("id", "created_at", "name", "vendor").Where("id = ?", snap.ID).Limit(1).Find(&existing)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected > 0 {
+		if !existing.CreatedAt.IsZero() {
+			snap.CreatedAt = existing.CreatedAt
+		} else {
+			snap.CreatedAt = time.Now()
+		}
+		if snap.Name == "" {
+			snap.Name = existing.Name
+		}
+		if snap.Vendor == "" {
+			snap.Vendor = existing.Vendor
+		}
+	}
+	return tx.Save(&snap).Error
+}
+
+func (d *DatabaseStore) write(dev *Device) error {
+	if d.DB == nil || dev == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return saveDeviceSnapshot(d.DB, *dev)
+}
+
 func (d *DatabaseStore) writeAll(devices []Device) error {
+	if d.DB == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	return d.DB.Transaction(func(tx *gorm.DB) error {
 		for i := range devices {
-			snap := toSnapshot(devices[i])
-			if err := tx.Save(&snap).Error; err != nil {
+			if err := saveDeviceSnapshot(tx, devices[i]); err != nil {
 				return err
 			}
 		}
@@ -81,95 +116,215 @@ func (d *DatabaseStore) writeAll(devices []Device) error {
 }
 
 func (d *DatabaseStore) writeSession(totalUp, totalDown int64, startTime time.Time) {
-	session := Session{}
-	session.Started_At = startTime
-	session.TotalDown = totalDown
-	session.TotalUp = totalUp
-	session.Ended_At = time.Now()
-	d.DB.Create(&session)
-}
-
-func (d *DatabaseStore) saveDay(devs []Device, up, down int64, day, hostIP, gwIP string) error {
+	if d.DB == nil || startTime.IsZero() {
+		return
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	var snap DaySnapshot
-	d.DB.Where("day = ?", day).Limit(1).Find(&snap)
+	now := time.Now()
+	res := d.DB.Model(&Session{}).
+		Where("started_at = ?", startTime).
+		Updates(map[string]any{
+			"ended_at":   now,
+			"total_up":   totalUp,
+			"total_down": totalDown,
+		})
+	if res.Error == nil && res.RowsAffected > 0 {
+		return
+	}
+	d.DB.Create(&Session{
+		Started_At: startTime,
+		Ended_At:   now,
+		TotalUp:    totalUp,
+		TotalDown:  totalDown,
+	})
+}
 
-	var prev DaySnapshot
-	d.DB.Where("day < ?", day).Order("day desc").Limit(1).Find(&prev)
-	hasPrev := prev.Day != ""
-	if snap.Day == "" {
-		snap = DaySnapshot{Day: day}
-		if hasPrev {
-			snap.LastTotalUp, snap.LastTotalDown = prev.LastTotalUp, prev.LastTotalDown
+func snapshotSession(s DaySnapshot, sess string) (SessionTotals, bool) {
+	if sess == "" {
+		return SessionTotals{}, false
+	}
+	if last, ok := s.Sessions[sess]; ok {
+		return last, true
+	}
+	if s.LastSession == sess {
+		return SessionTotals{Up: s.LastTotalUp, Down: s.LastTotalDown}, true
+	}
+	return SessionTotals{}, false
+}
+
+func deviceSession(dd DayDevice, sess string) (SessionTotals, bool) {
+	if sess == "" {
+		return SessionTotals{}, false
+	}
+	if last, ok := dd.Sessions[sess]; ok {
+		return last, true
+	}
+	if dd.LastSession == sess {
+		return SessionTotals{Up: dd.LastSent, Down: dd.LastRecv}, true
+	}
+	return SessionTotals{}, false
+}
+
+func (d *DatabaseStore) saveDay(devs []Device, up, down int64, day, hostIP, gwIP string) error {
+	if d.DB == nil || day == "" {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	return d.DB.Transaction(func(tx *gorm.DB) error {
+		var snap DaySnapshot
+		tx.Where("day = ?", day).Limit(1).Find(&snap)
+
+		var prev DaySnapshot
+		tx.Where("day < ?", day).Order("day desc").Limit(1).Find(&prev)
+		hasPrev := prev.Day != ""
+		sess := currentSessionKey()
+
+		if snap.Day == "" {
+			snap = DaySnapshot{Day: day}
 		}
-	}
-	snap.SavedAt = time.Now()
+		if snap.Sessions == nil {
+			snap.Sessions = make(map[string]SessionTotals)
+		}
+		if snap.LastSession != "" {
+			if _, ok := snap.Sessions[snap.LastSession]; !ok {
+				snap.Sessions[snap.LastSession] = SessionTotals{Up: snap.LastTotalUp, Down: snap.LastTotalDown}
+			}
+		}
+		snap.SavedAt = time.Now()
 
-	if up >= snap.LastTotalUp {
-		snap.TotalUp += up - snap.LastTotalUp
-	}
-	snap.LastTotalUp = up
-	if down >= snap.LastTotalDown {
-		snap.TotalDown += down - snap.LastTotalDown
-	}
-	snap.LastTotalDown = down
+		last, sameSession := snapshotSession(snap, sess)
+		if !sameSession && hasPrev {
+			if prevLast, ok := snapshotSession(prev, sess); ok {
+				last, sameSession = prevLast, true
+			}
+		}
+		if up > 0 {
+			if sameSession && up >= last.Up {
+				snap.TotalUp += up - last.Up
+			} else {
+				snap.TotalUp += up
+			}
+		}
+		if down > 0 {
+			if sameSession && down >= last.Down {
+				snap.TotalDown += down - last.Down
+			} else {
+				snap.TotalDown += down
+			}
+		}
+		if sess != "" {
+			snap.Sessions[sess] = SessionTotals{Up: up, Down: down}
+		}
+		snap.LastTotalUp = up
+		snap.LastTotalDown = down
+		snap.LastSession = sess
 
-	idx := make(map[string]int, len(snap.Devices))
-	for i := range snap.Devices {
-		idx[snap.Devices[i].MAC] = i
-	}
-	for _, dev := range devs {
-		mac := net.HardwareAddr(dev.MAC).String()
-		if _, ok := idx[mac]; !ok {
-			dd := DayDevice{MAC: mac}
-			if hasPrev {
-				for _, p := range prev.Devices {
-					if p.MAC == mac {
-						dd.LastSent, dd.LastRecv = p.LastSent, p.LastRecv
-						break
+		prevDevices := make(map[string]DayDevice, len(prev.Devices))
+		if hasPrev {
+			for _, p := range prev.Devices {
+				prevDevices[p.MAC] = p
+			}
+		}
+
+		idx := make(map[string]int, len(snap.Devices))
+		for i := range snap.Devices {
+			idx[snap.Devices[i].MAC] = i
+		}
+		for _, dev := range devs {
+			if len(dev.MAC) == 0 {
+				continue
+			}
+			mac := net.HardwareAddr(dev.MAC).String()
+			if _, ok := idx[mac]; !ok {
+				idx[mac] = len(snap.Devices)
+				snap.Devices = append(snap.Devices, DayDevice{MAC: mac})
+			}
+		}
+
+		for _, dev := range devs {
+			if len(dev.MAC) == 0 {
+				continue
+			}
+			mac := net.HardwareAddr(dev.MAC).String()
+			dd := &snap.Devices[idx[mac]]
+			if dd.Sessions == nil {
+				dd.Sessions = make(map[string]SessionTotals)
+			}
+			if dd.LastSession != "" {
+				if _, ok := dd.Sessions[dd.LastSession]; !ok {
+					dd.Sessions[dd.LastSession] = SessionTotals{Up: dd.LastSent, Down: dd.LastRecv}
+				}
+			}
+			if dev.Name != "" {
+				dd.Name = dev.Name
+			}
+			if ip := dev.IP.String(); ip != "" && ip != "<nil>" {
+				dd.IP = ip
+			}
+			if dev.Vendor != "" {
+				dd.Vendor = dev.Vendor
+			}
+			dd.Role = ""
+			if hostIP != "" && dd.IP == hostIP {
+				dd.Role = "host"
+			} else if gwIP != "" && dd.IP == gwIP {
+				dd.Role = "gateway"
+			}
+			dd.Reachable, dd.Blocked = dev.Reachable, dev.Blocked
+			dd.UpRate, dd.DownRate = dev.UpRate, dev.DownRate
+			dd.UpLimit, dd.DownLimit = dev.UpRateLimit, dev.DownRateLimit
+
+			devLast, devSameSession := deviceSession(*dd, sess)
+			if !devSameSession && hasPrev {
+				if p, ok := prevDevices[mac]; ok {
+					if prevLast, ok := deviceSession(p, sess); ok {
+						devLast, devSameSession = prevLast, true
 					}
 				}
 			}
-			idx[mac] = len(snap.Devices)
-			snap.Devices = append(snap.Devices, dd)
+			if dev.BytesSent > 0 {
+				if devSameSession && dev.BytesSent >= devLast.Up {
+					dd.BytesSent += dev.BytesSent - devLast.Up
+				} else {
+					dd.BytesSent += dev.BytesSent
+				}
+			}
+			if dev.BytesReceived > 0 {
+				if devSameSession && dev.BytesReceived >= devLast.Down {
+					dd.BytesRecv += dev.BytesReceived - devLast.Down
+				} else {
+					dd.BytesRecv += dev.BytesReceived
+				}
+			}
+			if sess != "" {
+				dd.Sessions[sess] = SessionTotals{Up: dev.BytesSent, Down: dev.BytesReceived}
+			}
+			dd.LastSent = dev.BytesSent
+			dd.LastRecv = dev.BytesReceived
+			dd.LastSession = sess
 		}
-	}
 
-	for _, dev := range devs {
-		mac := net.HardwareAddr(dev.MAC).String()
-		dd := &snap.Devices[idx[mac]]
-		dd.Name, dd.IP, dd.Vendor = dev.Name, dev.IP.String(), dev.Vendor
-		dd.Role = ""
-		if dd.IP == hostIP {
-			dd.Role = "host"
-		} else if dd.IP == gwIP {
-			dd.Role = "gateway"
-		}
-		dd.Reachable, dd.Blocked = dev.Reachable, dev.Blocked
-		dd.UpRate, dd.DownRate = dev.UpRate, dev.DownRate
-		dd.UpLimit, dd.DownLimit = dev.UpRateLimit, dev.DownRateLimit
-		if dev.BytesSent >= dd.LastSent {
-			dd.BytesSent += dev.BytesSent - dd.LastSent
-		}
-		dd.LastSent = dev.BytesSent
-		if dev.BytesReceived >= dd.LastRecv {
-			dd.BytesRecv += dev.BytesReceived - dd.LastRecv
-		}
-		dd.LastRecv = dev.BytesReceived
-	}
-
-	return d.DB.Save(&snap).Error
+		return tx.Save(&snap).Error
+	})
 }
 
 func (d *DatabaseStore) days() []string {
+	if d.DB == nil {
+		return nil
+	}
 	var out []string
 	d.DB.Model(&DaySnapshot{}).Order("day desc").Pluck("day", &out)
 	return out
 }
 
 func (d *DatabaseStore) day(day string) (DaySnapshot, bool) {
+	if d.DB == nil {
+		return DaySnapshot{}, false
+	}
 	var snap DaySnapshot
 	if d.DB.Where("day = ?", day).First(&snap).Error != nil {
 		return snap, false
@@ -178,6 +333,9 @@ func (d *DatabaseStore) day(day string) (DaySnapshot, bool) {
 }
 
 func (d *DatabaseStore) loadAll() []*Device {
+	if d.DB == nil {
+		return nil
+	}
 	var snapshots []DeviceSnapShot
 
 	result := d.DB.Find(&snapshots)
@@ -207,12 +365,15 @@ func (d *DatabaseStore) init(path string) error {
 }
 
 func (d *DatabaseStore) find(key string) *Device {
-	dev := &Device{}
-	res := d.DB.Where("id = ?", key).First(dev)
+	if d.DB == nil {
+		return nil
+	}
+	var snap DeviceSnapShot
+	res := d.DB.Where("id = ?", key).First(&snap)
 	if res.Error != nil {
 		return nil
 	}
-	return dev
+	return fromSnapshot(snap)
 }
 
 type Session struct {
@@ -223,6 +384,11 @@ type Session struct {
 	TotalDown int64
 }
 
+type SessionTotals struct {
+	Up   int64
+	Down int64
+}
+
 type DaySnapshot struct {
 	Day           string `gorm:"primaryKey"`
 	SavedAt       time.Time
@@ -230,35 +396,35 @@ type DaySnapshot struct {
 	TotalDown     int64
 	LastTotalUp   int64
 	LastTotalDown int64
-	Devices       []DayDevice `gorm:"serializer:json"`
+	LastSession   string
+	Sessions      map[string]SessionTotals `gorm:"serializer:json"`
+	Devices       []DayDevice              `gorm:"serializer:json"`
 }
 
 type DayDevice struct {
-	Name      string
-	IP        string
-	MAC       string
-	Vendor    string
-	Role      string
-	Reachable bool
-	Blocked   bool
-	BytesSent int64
-	BytesRecv int64
-	LastSent  int64
-	LastRecv  int64
-	UpRate    float64
-	DownRate  float64
-	UpLimit   float64
-	DownLimit float64
+	Name        string
+	IP          string
+	MAC         string
+	Vendor      string
+	Role        string
+	Reachable   bool
+	Blocked     bool
+	BytesSent   int64
+	BytesRecv   int64
+	LastSent    int64
+	LastRecv    int64
+	LastSession string
+	Sessions    map[string]SessionTotals
+	UpRate      float64
+	DownRate    float64
+	UpLimit     float64
+	DownLimit   float64
 }
 
 type DeviceSnapShot struct {
-	/////////////////
-	// @Gorm Specific
-	/////////////////
 	ID        string    `json:"id" gorm:"primaryKey"`
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`
-	/////////////////
 
 	Name          string    `json:"name" gorm:"column:name;null"`
 	Vendor        string    `json:"vendor" gorm:"column:vendor;null"`

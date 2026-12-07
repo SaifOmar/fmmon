@@ -11,7 +11,7 @@ import (
 	"log"
 	"strconv"
 	"time"
-	// "net"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -178,6 +178,10 @@ func getMaxFrameLen() int {
 	return 1500 + 14
 }
 
+func defaultGatewayIP(_ Device) net.IP {
+	return net.ParseIP("192.168.1.1")
+}
+
 // ensureNetRawCap makes sure this process is running with CAP_NET_RAW.
 //
 // The capability lives on the binary as a file capability, which only the
@@ -200,6 +204,17 @@ func EnsureNetRawCap() (bool, string) {
 		return false, fmt.Sprintf("cannot resolve %s: %v", exe, err)
 	}
 
+	// Try granting the capability directly with setcap first. This works when
+	// the user is root (or has passwordless sudo), avoiding polkit entirely
+	// for development and manual installs.
+	if err := exec.Command("setcap", "cap_net_raw=+ep", self).Run(); err == nil {
+		if execErr := syscall.Exec(self, os.Args, os.Environ()); execErr != nil {
+			return false, fmt.Sprintf("restarting with the new capability failed: %v", execErr)
+		}
+	}
+
+	// Fall back to pkexec for unprivileged users: polkit authorises the
+	// grant-cap helper, which runs setcap as root and then we re-exec.
 	cmd := exec.Command("pkexec", grantCapHelper, self)
 	cmd.Env = os.Environ()
 	out, err := cmd.CombinedOutput()
@@ -214,9 +229,9 @@ func EnsureNetRawCap() (bool, string) {
 		if err.ExitCode() == 126 {
 			return false, "Permission to read network packets was cancelled. Run fmmon again and approve the password prompt to continue."
 		}
-		return false, fmt.Sprintf("Permission denied for %s (pkexec exit %d).\n%s", self, err.ExitCode(), strings.TrimSpace(string(out)))
+		return false, fmt.Sprintf("packet capture permission denied for %s.\n\nFix: run one of:\n  sudo setcap cap_net_raw+ep %s\n  sudo ./install.sh\n\nDetails: %s", self, self, strings.TrimSpace(string(out)))
 	case *exec.Error:
-		return false, fmt.Sprintf("pkexec could not be started: %v", err)
+		return false, fmt.Sprintf("pkexec could not be started. Fix: run:\n  sudo setcap cap_net_raw+ep %s\n  or: sudo ./install.sh\n\nError: %v", self, err)
 	default:
 		return false, fmt.Sprintf("requesting packet capture permission failed: %v", err)
 	}

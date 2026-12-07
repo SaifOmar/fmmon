@@ -1,126 +1,114 @@
 package main
 
 import (
-	"embed"
+	_ "embed"
 	"fmt"
 	"log"
-	"sync/atomic"
 
-	"github.com/wailsapp/wails/v3/pkg/application"
-	"github.com/wailsapp/wails/v3/pkg/events"
-
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+	"github.com/saif/spoofer/desktop"
 	"github.com/saif/spoofer/engine"
 )
-
-//go:embed all:frontend/dist
-var assets embed.FS
 
 //go:embed build/trayicon.png
 var trayIcon []byte
 
 func main() {
 	eng := &engine.Engine{}
-	deviceService := &DeviceService{Engine: eng}
+	var startupErr string
+	var app *desktop.App
 
-	// A successful grant replaces this process, so nothing below runs twice.
 	granted, grantErr := engine.EnsureNetRawCap()
 	if granted {
 		go func() {
 			defer func() {
 				if r := recover(); r != nil {
-					log.Printf("engine failed: %v", r)
-					deviceService.SetStartupError(fmt.Sprintf("engine failed: %v", r))
+					msg := fmt.Sprintf("engine failed: %v", r)
+					log.Printf("%s", msg)
+					if app != nil && app.Window != nil {
+						app.Window.Update(func() { app.StartupErr = msg })
+					}
 				}
 			}()
 			eng.Setup()
 			go eng.Start()
 		}()
-		fmt.Println("engine started")
 	} else {
-		deviceService.SetStartupError(grantErr)
+		startupErr = grantErr
 	}
 
-	// Closing the window only hides it; the engine keeps shaping traffic.
-	// ShouldQuit is the single place that marks a real shutdown (tray Quit,
-	// logout, signal) so the close hook can tell it apart from the X button.
-	var quitting atomic.Bool
+	app = desktop.New(eng, startupErr)
 
-	app := application.New(application.Options{
-		Name:        "fmmon",
-		Description: "A network monitor and traffic shaper",
-		Services: []application.Service{
-			application.NewService(deviceService),
-		},
-		Assets: application.AssetOptions{
-			Handler: application.AssetFileServerFS(assets),
-		},
-		ShouldQuit: func() bool {
-			quitting.Store(true)
-			return true
-		},
+	mygo.App.WhenReady(func() {
+		app.Window = mygo.NewWindow(mygo.WindowOptions{
+			Title:           "fmmon",
+			Width:           1180,
+			Height:          760,
+			MinWidth:        980,
+			MinHeight:       640,
+			StateKey:        "main",
+			Vibrancy:        mygo.VibrancySidebar,
+			BackgroundColor: "light-dark(#f2f3f6, #141518)",
+			Content:         ui.View(app.View),
+		})
 
-		OnShutdown: func() {
-			eng.Shutdown()
-		},
-		Mac: application.MacOptions{
-			ApplicationShouldTerminateAfterLastWindowClosed: false,
-		},
-		Windows: application.WindowsOptions{DisableQuitOnLastWindowClosed: true},
-		Linux:   application.LinuxOptions{DisableQuitOnLastWindowClosed: true},
+		quitting := false
+		mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
+			quitting = true
+		})
+
+		app.Window.OnClose(func(e *mygo.CloseEvent) {
+			if quitting {
+				return
+			}
+			e.PreventDefault()
+			app.Window.Hide()
+		})
+
+		app.Window.OnMinimize(func() {
+			if quitting {
+				return
+			}
+			app.Window.Hide()
+		})
+
+		setupTray(app)
+		app.Start()
 	})
 
-	win := app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Title:            "fmmon",
-		Width:            1000,
-		Height:           618,
-		BackgroundColour: application.NewRGB(6, 7, 15),
-		URL:              "/",
-	})
-
-	// Cancel the close and hide instead. The default listener that destroys
-	// the window only runs when this hook lets the event through.
-	win.RegisterHook(events.Common.WindowClosing, func(event *application.WindowEvent) {
-		if quitting.Load() {
-			return
-		}
-		event.Cancel()
-		win.Hide()
-	})
-
-	// Minimising parks the window in the tray instead of leaving a taskbar
-	// entry behind. The event still happens natively; we just hide after it.
-	win.RegisterHook(events.Common.WindowMinimise, func(event *application.WindowEvent) {
-		if quitting.Load() {
-			return
-		}
-		win.Hide()
-	})
-
-	showWindow := func() {
-		win.UnMinimise()
-		win.Show()
-		win.Focus()
-	}
-
-	tray := app.SystemTray.New()
-	tray.SetIcon(trayIcon)
-	tray.SetTooltip("fmmon")
-
-	menu := application.NewMenu()
-	menu.Add("Show fmmon").OnClick(func(*application.Context) { showWindow() })
-	menu.AddSeparator()
-	menu.Add("Quit fmmon").OnClick(func(*application.Context) { app.Quit() })
-	tray.SetMenu(menu)
-
-	tray.OnClick(func() {
-		if win.IsVisible() {
-			win.Hide()
-			return
-		}
-		showWindow()
-	})
-
-	if err := app.Run(); err != nil {
+	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
 	}
+	eng.Shutdown()
+}
+
+func setupTray(app *desktop.App) {
+	tray, err := mygo.NewTray(mygo.TrayOptions{
+		ID:      "fmmon",
+		Icon:    trayIcon,
+		ToolTip: "fmmon",
+		Menu: mygo.NewMenu([]*mygo.MenuItem{
+			{Label: "Show fmmon", Click: func(*mygo.MenuItem, *mygo.Window) { showWindow(app.Window) }},
+			mygo.Separator(),
+			{Label: "Quit fmmon", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }},
+		}),
+	})
+	if err != nil {
+		log.Printf("tray unavailable: %v", err)
+		return
+	}
+	tray.OnClick(func() {
+		if app.Window.IsVisible() {
+			app.Window.Hide()
+			return
+		}
+		showWindow(app.Window)
+	})
+}
+
+func showWindow(w *mygo.Window) {
+	w.Restore()
+	w.Show()
+	w.Focus()
 }

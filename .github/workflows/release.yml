@@ -19,46 +19,122 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26.9'
+          go-version-file: go.mod
           cache: true
-
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
 
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config \
-            libgtk-4-dev libwebkitgtk-6.0-dev libsoup-3.0-dev libglib2.0-dev \
-            libpcap-dev
+          sudo apt-get install -y --no-install-recommends build-essential libpcap-dev
 
-      - name: Install Wails3
-        run: |
-          go install github.com/wailsapp/wails/v3/cmd/wails3@v3.0.0-beta.31
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Test
+        run: go test -v ./engine ./desktop -count=1
 
       - name: Build
-        run: wails3 build
+        run: go build -ldflags="-s -w" -o fmmon .
+
+      - name: Upload Linux binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: fmmon-linux-amd64
+          path: fmmon
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download WinDivert 2.2.2
+        shell: pwsh
+        run: |
+          $url = "https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip"
+          $zip = "$env:RUNNER_TEMP\WinDivert.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne "63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15") {
+            throw "Unexpected WinDivert SHA256: $hash"
+          }
+          Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\windivert" -Force
+
+      - name: Test
+        shell: pwsh
+        run: |
+          Copy-Item "$env:RUNNER_TEMP\windivert\WinDivert-2.2.2-A\x64\WinDivert.dll" -Destination "engine\"
+          Copy-Item "$env:RUNNER_TEMP\windivert\WinDivert-2.2.2-A\x64\WinDivert64.sys" -Destination "engine\"
+          try {
+            go test -v ./engine ./desktop -count=1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue "engine\WinDivert.dll", "engine\WinDivert64.sys"
+          }
+
+      - name: Build
+        shell: pwsh
+        run: go run github.com/egoist/mygo/cmd/mygo@v0.10.0 build -platform windows/amd64 -skip-installer -o dist
+
+      - name: Package Windows release
+        shell: pwsh
+        run: |
+          $stage = "dist\fmmon-windows-amd64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "dist\windows-amd64\fmmon.exe" -Destination $stage
+          Copy-Item "$env:RUNNER_TEMP\windivert\WinDivert-2.2.2-A\x64\WinDivert.dll" -Destination $stage
+          Copy-Item "$env:RUNNER_TEMP\windivert\WinDivert-2.2.2-A\x64\WinDivert64.sys" -Destination $stage
+          Copy-Item "$env:RUNNER_TEMP\windivert\WinDivert-2.2.2-A\LICENSE" -Destination "$stage\WinDivert-LICENSE.txt"
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\fmmon-windows-amd64.zip" -Force
+
+      - name: Upload Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: fmmon-windows-amd64
+          path: dist/fmmon-windows-amd64.zip
+
+  release:
+    name: Publish Release
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
 
       - name: Create pre-release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          chmod +x artifacts/fmmon-linux-amd64/fmmon
           notes=$(cat <<'EOF'
-          Linux pre-release.
+          Pre-release for Linux and Windows (`amd64`).
 
-          - Day history: pick a saved day from the Devices header to see that day read-only
-          - Day totals accumulate across saves and roll over at local midnight
-          - Device usage, names, blocks, and rate limits survive an unreachable → reachable cycle
-          - New app and tray icons
+          ### Windows
+          - Full networking backend using WinDivert (`WINDIVERT_LAYER_NETWORK_FORWARD`) for IPv4 forwarding, per-device blocking, and per-device upload/download rate limiting
+          - Automatic UAC elevation prompt, dynamic default gateway detection, and startup prerequisite checks
+          - Extract `fmmon-windows-amd64.zip` keeping `fmmon.exe`, `WinDivert.dll`, and `WinDivert64.sys` in the same folder
+          - Prerequisite: install [Npcap](https://npcap.com) and run `fmmon.exe` as Administrator
+
+          ### Desktop UI
+          - Native MyGo desktop UI with live device monitoring, day history, blocking, and rate limits
           EOF
           )
-          gh release create "$GITHUB_REF_NAME" bin/fmmon \
-            --prerelease \
-            --title "$GITHUB_REF_NAME linux" \
-            --notes "$notes"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              artifacts/fmmon-linux-amd64/fmmon \
+              artifacts/fmmon-windows-amd64/fmmon-windows-amd64.zip \
+              --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              artifacts/fmmon-linux-amd64/fmmon \
+              artifacts/fmmon-windows-amd64/fmmon-windows-amd64.zip \
+              --prerelease \
+              --title "$GITHUB_REF_NAME" \
+              --notes "$notes"
+          fi
