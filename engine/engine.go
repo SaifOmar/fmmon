@@ -100,14 +100,26 @@ func (e *Engine) Shutdown() {
 
 	restore := func(handle *pcap.Handle, gw *gateway, d *Device) {
 		log.Printf("sending restore path to Name: %s, IP: %s", d.Name, d.IP.String())
-		arpSendOperation(
+		// Restore victim's ARP entry for the gateway.
+		_ = arpSendOperation(
 			net.HardwareAddr(gw.mac),
 			net.HardwareAddr(d.MAC),
 			net.HardwareAddr(gw.mac),
 			net.HardwareAddr(d.MAC),
 			gw.ip.To4(),
 			d.IP.To4(),
-			layers.ARPRequest,
+			layers.ARPReply,
+			handle,
+		)
+		// Restore gateway's ARP entry for the victim.
+		_ = arpSendOperation(
+			net.HardwareAddr(d.MAC),
+			net.HardwareAddr(gw.mac),
+			net.HardwareAddr(d.MAC),
+			net.HardwareAddr(gw.mac),
+			d.IP.To4(),
+			gw.ip.To4(),
+			layers.ARPReply,
 			handle,
 		)
 	}
@@ -115,7 +127,7 @@ func (e *Engine) Shutdown() {
 	if gw := gateWay.Load(); gw != nil && e.Host.Interface != "" {
 		if handle, err := pcap.OpenLive(e.Host.Interface, 1600, true, 1000*time.Millisecond); err == nil {
 			for i := range devices {
-				if d := &devices[i]; !e.Host.IP.Equal(d.IP) && len(d.IP) > 0 && len(d.MAC) > 0 {
+				if d := &devices[i]; !e.Host.IP.Equal(d.IP) && !gw.ip.Equal(d.IP) && len(d.IP) > 0 && len(d.MAC) > 0 {
 					restore(handle, gw, d)
 				}
 			}
@@ -386,6 +398,9 @@ func (e *Engine) LoadPrevSession() {
 		d.prevBytesSent = d.BytesSent
 		d.prevBytesRecv = d.BytesReceived
 		d.lastMeasure = now
+		if !e.Host.IP.Equal(d.IP) && len(d.IP) > 0 && len(d.MAC) == 6 {
+			pinNeighbor(d.IP, net.HardwareAddr(d.MAC))
+		}
 		merged[key] = &d
 		mac := net.HardwareAddr(d.MAC).String()
 		offsets[mac] = loadedOffset{sent: d.BytesSent, recv: d.BytesReceived}
@@ -727,17 +742,21 @@ func (e *Engine) Start() {
 		case device := <-deviceCh:
 			e.Devices.mu.Lock()
 			if net.HardwareAddr(device.MAC).String() == net.HardwareAddr(e.Host.MAC).String() {
+				e.Devices.mu.Unlock()
 				panic(fmt.Sprintf("SELF-POISONED DEVICE:%s %s", device.IP, net.HardwareAddr(e.Host.MAC).String()))
 			}
 
 			hash := createDeviceHash(device.IP.String(), net.HardwareAddr(device.MAC).String())
 			if existing, ok := e.Devices.Devices[hash]; ok {
 				if !existing.IP.Equal(device.IP) {
+					unpinNeighbor(existing.IP)
 					existing.IP = device.IP
 				}
+				pinNeighbor(device.IP, net.HardwareAddr(device.MAC))
 				existing.lastSeen = time.Now()
 				existing.Reachable = true
 			} else {
+				pinNeighbor(device.IP, net.HardwareAddr(device.MAC))
 				e.Devices.Devices[hash] = device
 				go getDeviceName(nameChan, device.IP.String(), net.HardwareAddr(device.MAC).String(), e.loaded)
 			}
@@ -782,14 +801,24 @@ func arpRecieve(deviceCh chan *Device, host Device, handle *pcap.Handle, ctx con
 
 			if gateWay.Load() == nil && gwTarget != nil {
 				if srcIP.Equal(gwTarget) {
-					gateWay.Store(&gateway{ip: srcIP, mac: srcMAC})
-					fmt.Println("found gateway" + fmt.Sprintf("%s %s", srcIP.String(), srcMAC.String()))
+					gwIPCopy := make(net.IP, len(srcIP))
+					copy(gwIPCopy, srcIP)
+					gwMACCopy := make(net.HardwareAddr, len(srcMAC))
+					copy(gwMACCopy, srcMAC)
+					pinNeighbor(gwIPCopy, gwMACCopy)
+					gateWay.Store(&gateway{ip: gwIPCopy, mac: gwMACCopy})
+					fmt.Println("found gateway" + fmt.Sprintf("%s %s", gwIPCopy.String(), gwMACCopy.String()))
 				}
 			}
 
+			devIPCopy := make(net.IP, len(arp.SourceProtAddress))
+			copy(devIPCopy, arp.SourceProtAddress)
+			devMACCopy := make(net.HardwareAddr, len(arp.SourceHwAddress))
+			copy(devMACCopy, arp.SourceHwAddress)
+
 			device := &Device{
-				IP:        net.IP(arp.SourceProtAddress),
-				MAC:       net.HardwareAddr(arp.SourceHwAddress),
+				IP:        devIPCopy,
+				MAC:       devMACCopy,
 				Reachable: true,
 				lastSeen:  time.Now(),
 				Mask: Mask{

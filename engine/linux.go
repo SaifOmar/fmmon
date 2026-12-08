@@ -178,6 +178,9 @@ func getMaxFrameLen() int {
 	return 1500 + 14
 }
 
+func pinNeighbor(ip net.IP, mac net.HardwareAddr) {}
+func unpinNeighbor(ip net.IP)                      {}
+
 func defaultGatewayIP(_ Device) net.IP {
 	return net.ParseIP("192.168.1.1")
 }

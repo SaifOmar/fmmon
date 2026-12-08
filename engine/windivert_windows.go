@@ -19,6 +19,9 @@ const (
 	winDivertLayerNetwork        uint32 = 0
 	winDivertLayerNetworkForward uint32 = 1
 
+	winDivertFlagSniff    uint64 = 0x0001
+	winDivertFlagRecvOnly uint64 = 0x0004
+
 	winDivertShutdownRecv uint32 = 1
 	winDivertShutdownSend uint32 = 2
 	winDivertShutdownBoth uint32 = 3
